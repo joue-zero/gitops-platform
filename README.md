@@ -1,177 +1,143 @@
-# Production-Grade GitOps Platform
+<div align="center">
 
-An end-to-end, highly available cloud-native platform deployed on AWS. This repository demonstrates a complete DevOps lifecycle, from Infrastructure as Code (IaC) to automated CI/CD pipelines, container orchestration, and GitOps continuous delivery.
+# gitops-platform
 
-## 🗺️ Architecture
+**A production-style cloud platform on AWS, built end to end: Terraform, GitHub Actions with OIDC, Kubernetes on EKS, and GitOps delivery with Argo CD.**
 
-![Architecture diagram: GitHub Actions builds and pushes to ECR via OIDC, then deploys over SSH through a bastion to an app EC2 instance in a private subnet, which talks to RDS Postgres in a data subnet](docs/architecture.svg)
+[![CI](https://github.com/joue-zero/gitops-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/joue-zero/gitops-platform/actions/workflows/ci.yml)
+[![Helm chart](https://github.com/joue-zero/gitops-platform/actions/workflows/helm-chart.yml/badge.svg)](https://github.com/joue-zero/gitops-platform/actions/workflows/helm-chart.yml)
+[![Terraform](https://github.com/joue-zero/gitops-platform/actions/workflows/terraform.yml/badge.svg)](https://github.com/joue-zero/gitops-platform/actions/workflows/terraform.yml)
 
-Traffic is bounded by security groups at every hop: the ALB accepts public HTTP/HTTPS, the app server only accepts traffic from the ALB and the bastion, and RDS only accepts traffic from the app server. The app server and database sit in private/data subnets with no direct internet inbound.
+![AWS](https://img.shields.io/badge/AWS-232F3E?style=flat-square&logo=amazon-aws&logoColor=white)
+![Terraform](https://img.shields.io/badge/Terraform-7B42BC?style=flat-square&logo=terraform&logoColor=white)
+![Kubernetes](https://img.shields.io/badge/EKS-326CE5?style=flat-square&logo=kubernetes&logoColor=white)
+![Helm](https://img.shields.io/badge/Helm-0F1689?style=flat-square&logo=helm&logoColor=white)
+![Argo CD](https://img.shields.io/badge/Argo_CD-EF7B4D?style=flat-square&logo=argo&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/GitHub_Actions-2088FF?style=flat-square&logo=github-actions&logoColor=white)
+![Ansible](https://img.shields.io/badge/Ansible-EE0000?style=flat-square&logo=ansible&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white)
 
-## 🏗️ Architecture & Tech Stack
+</div>
 
-- **Cloud Provider:** AWS
-- **Infrastructure as Code:** Terraform
-- **Containerization:** Docker (Multi-stage Alpine builds)
-- **CI/CD:** GitHub Actions (with AWS OIDC Federation)
-- **Container Registry:** Amazon ECR
-- **Orchestration & Delivery (Upcoming):** Amazon EKS, Helm, ArgoCD
-- **Observability (Upcoming):** Prometheus, Grafana, Loki
-- **Security (Upcoming):** Trivy, Checkov
+> **One push to `main` builds one immutable image and delivers it two ways:** Ansible deploys it to EC2 behind an ALB, and a Git commit tells Argo CD to roll it out on EKS. Everything, including the cluster, the load balancer controller and Argo CD itself, is created by Terraform from a clean AWS account.
 
----
+![AWS architecture](docs/diagrams/1-aws-architecture.svg)
 
-## 🚀 Current Implementation Status
+## What this project demonstrates
 
-### Phase 1: Terraform Foundation (Completed)
-Architected a resilient, multi-tier AWS network topology using decoupled Terraform modules.
-- **Networking:** Provisioned isolated Public, Private, and Data subnets across multiple Availability Zones.
-- **Security:** Deployed a strict Bastion proxy jump and minimal-privilege Security Groups.
-- **Data Layer:** Provisioned a secure, private RDS PostgreSQL instance.
-- **State Management:** Implemented remote state via Amazon S3 with versioning and state locking to prevent execution collisions.
+| Skill | Evidence in this repo |
+|---|---|
+| **Infrastructure as Code** | 10 Terraform modules, two states (`foundation` and `dev`), S3 remote state with native locking. See [`terraform/`](terraform). |
+| **Secure CI/CD, no stored keys** | GitHub Actions assumes short-lived AWS roles through OIDC. Three roles with different trust: image push, read-only plan, gated apply. See [`foundation-iam`](terraform/modules/foundation-iam/main.tf). |
+| **Kubernetes on EKS** | Cluster, managed node group, EKS access entries (no `aws-auth`), VPC CNI with NetworkPolicy enforcement, IRSA. See [`eks`](terraform/modules/eks/main.tf). |
+| **GitOps** | Argo CD with an app-of-apps root, auto-sync, prune and self-heal. Release is a commit, rollback is `git revert`. See [`gitops-platform-config`](https://github.com/joue-zero/gitops-platform-config). |
+| **Production-grade Helm chart** | Non-root, read-only filesystem, PDB, topology spread, HPA, NetworkPolicy, values schema, and a CI gate with `helm lint`, `kubeconform` and `kube-score`. See [`helm/app`](helm/app). |
+| **Network and security design** | Three-tier VPC across two AZs, security groups chained ALB to app to DB, private subnets with no public IPs, bastion for SSH, encrypted RDS with a managed secret. |
+| **Configuration management** | Ansible with a dynamic EC2 inventory, bastion jump, and four roles (`common`, `docker`, `nginx`, `app-deploy`). |
+| **Cost awareness** | The dev environment is disposable: destroyed on demand or on a schedule, rebuilt from Git with no manual bootstrap. |
 
-### Phase 2: Containers & CI/CD (Completed)
-Engineered an automated, zero-trust deployment pipeline.
-- **Dockerization:** Wrote multi-stage Dockerfiles optimizing build caching and reducing the final production image footprint by over 60%.
-- **OIDC Authentication:** Configured GitHub Actions to assume temporary AWS IAM roles via OpenID Connect, eliminating long-lived credentials from repository secrets.
-- **Automated Pipeline:** Structured a strict quality gate pipeline (Test → Build → Push → Deploy) that tags images with immutable git-SHAs, pushes them to Amazon ECR, then runs an Ansible playbook (SSH via the bastion) to pull and run the new image on the app server.
+## How a change reaches production
 
----
+![CI/CD and GitOps flow](docs/diagrams/2-cicd-gitops-flow.svg)
 
-## 🗺️ Project Roadmap
+1. A push to `main` runs the app tests. A failure stops the pipeline.
+2. The image is built with a cached Buildx and pushed to ECR, tagged only with the **full git SHA**. The repository is `IMMUTABLE`, so a tag can never be overwritten.
+3. **Path A, EC2:** the `deploy` job runs an Ansible playbook over SSH through the bastion. The inventory is discovered from EC2 tags and the job fails if it finds zero hosts.
+4. **Path B, EKS:** the `update-gitops` job commits the new SHA to [`gitops-platform-config`](https://github.com/joue-zero/gitops-platform-config). Argo CD sees the commit and rolls the Deployment out with zero downtime (`maxUnavailable: 0` plus a `preStop` pause).
+5. Pull requests run tests and the build but never push or deploy.
 
-This project is being developed in iterative phases to mimic a real-world enterprise platform rollout:
+## GitOps on Kubernetes
 
-- [x] **Phase 1:** AWS Infrastructure Foundation (Terraform)
-- [x] **Phase 2:** Containerization & Continuous Integration (Docker, GH Actions, ECR)
-- [x] **Phase 2.5:** Ephemeral Dev Environment (foundation/environment state split, on-demand + scheduled destroy)
-- [ ] **Phase 3:** Kubernetes on EKS (Provisioning cluster, deploying via Helm) — *built and verified on a real cluster; EC2 path not removed yet*
-- [ ] **Phase 4:** GitOps Continuous Delivery (Decoupling CI/CD with ArgoCD) — *built and verified on a real cluster*
-- [ ] **Phase 5:** Observability Stack (Metrics and log aggregation via Prometheus/Grafana)
-- [ ] **Phase 6:** DevSecOps (Integrating Trivy image scanning and Checkov IaC analysis)
-- [ ] **Phase 7:** Platform Polish & Cost Optimization
+![GitOps with Argo CD](docs/diagrams/4-gitops-argocd.svg)
 
----
+Terraform installs Argo CD and a single root Application right after the cluster. From then on, everything is declared in Git. Adding a workload is a pull request. A recreated cluster rebuilds itself from the config repository with no manual steps.
 
-## 📂 Repository Structure
+Verified on a real cluster: pods run under the `restricted` Pod Security profile, a release and a rollback through Git each take seconds, manual drift is reverted, the HPA reads metrics, NetworkPolicy blocks outbound traffic while allowing DNS, and the ALB serves `/health` from the internet.
+
+## Infrastructure as Code and trust model
+
+![Terraform and OIDC trust](docs/diagrams/3-terraform-and-trust.svg)
+
+| Role | Who can assume it | What it can do |
+|---|---|---|
+| `github-role` | This repository | Push images to ECR, describe EC2 for the Ansible inventory |
+| `tf-plan-role` | Pull requests and `main` | Read-only, plus the state lock file |
+| `tf-apply-role` | `main` or the `dev` environment | Create and change infrastructure, only after a human approves |
+
+A merge to `main` never silently changes infrastructure. The apply job applies the **exact plan file that was reviewed**, behind a GitHub Environment approval.
+
+## Key design decisions
+
+Short version below. The reasoning for each is in [docs/decisions.md](docs/decisions.md).
+
+- **Two Terraform states.** CI's own permissions live in `foundation`, so destroying the ephemeral `dev` environment can never delete the roles needed to bring it back.
+- **OIDC everywhere.** No cloud credentials are stored in GitHub, so there is nothing to rotate or leak.
+- **Immutable SHA tags.** What ran in dev is exactly what a rollback restores.
+- **Load balancer controller installed by Terraform, not Argo CD.** It is destroyed after the apps, so it can still delete the load balancers their Ingresses created.
+- **EKS access entries instead of `aws-auth`.** Access is explicit, and the cluster creator is not an implicit admin.
+- **S3 native state locking.** No DynamoDB table to run. See [notes](notes/s3-native-locking.md).
+- **Unattended nightly destroy.** A safety net for forgotten environments only works if it does not wait for an approval.
+
+## Project status
+
+| Phase | Scope | Status |
+|---|---|---|
+| 1 | AWS foundation: VPC, three subnet tiers, security groups, RDS, remote state | Done |
+| 2 | Docker, GitHub Actions with OIDC, ECR, Ansible deploy | Done |
+| 2.5 | Ephemeral dev environment, foundation/dev state split, on-demand and scheduled destroy | Done |
+| 3 | Kubernetes on EKS, hardened Helm chart, load balancer controller | Built and verified on a real cluster. The EC2 path stays until the new path is fully proven |
+| 4 | GitOps delivery with Argo CD, release and rollback through Git | Built and verified on a real cluster |
+| 5 | Observability: Prometheus, Grafana, Loki, alerts | Next |
+| 6 | DevSecOps: Trivy image scanning, Checkov IaC analysis | Planned |
+| 7 | Polish and cost optimization | Planned |
+
+ECR already scans every image on push. Trivy and Checkov would add scanning in the pipeline itself.
+
+## Repository layout
 
 ```text
 .
-├── .github/
-│   └── workflows/
-│       ├── ci.yml                # App pipeline (Test, Build, Push to ECR, Deploy)
-│       ├── helm-chart.yml        # Chart quality gate (lint, schema, kube-score)
-│       └── terraform*.yml        # Plan/apply, manual up/down, nightly destroy
-├── app/                          # Application source code
-│   ├── Dockerfile                # Multi-stage production container
-│   ├── docker-compose.yml        # Local development environment
-│   └── ...
-├── helm/
-│   ├── app/                      # Hardened Helm chart for the app (see its README)
-│   └── scripts/validate-chart.sh # The chart gate, identical locally and in CI
-└── terraform/
-    ├── environments/
-    │   ├── foundation/           # Persistent: OIDC, CI roles, ECR. Applied once, manually.
-    │   └── dev/                  # Ephemeral: VPC, compute, RDS. Destroyed/recreated freely.
-    └── modules/
-        ├── foundation-iam/       # OIDC provider, CI roles (github, tf-plan, tf-apply)
-        ├── ecr/                  # App image registry
-        ├── compute-iam/          # SSH key pair, EC2 instance role
-        ├── compute/              # Bastion, App instances, ALB
-        ├── eks/                  # EKS cluster, managed node group, access entries, VPC CNI add-on, IRSA OIDC
-        ├── lb-controller/        # AWS Load Balancer Controller + its IRSA role
-        ├── argocd/               # Argo CD + root app-of-apps, installed by Terraform
-        ├── data/                 # RDS Postgres
-        ├── networking/           # VPC, Subnets, IGW, NAT
-        └── security-groups/      # Stateful firewall rules
-
+├── .github/workflows/
+│   ├── ci.yml                      # test, build, push, deploy (Ansible), update-gitops
+│   ├── helm-chart.yml              # chart gate: lint, schema, kube-score
+│   ├── terraform.yml               # plan on PR, gated apply on main
+│   ├── terraform-manage.yml        # on-demand apply or destroy of dev
+│   └── terraform-nightly-destroy.yml
+├── app/                            # Node.js service, multi-stage non-root Dockerfile
+├── ansible/                        # dynamic inventory, bastion jump, 4 roles
+├── helm/app/                       # hardened chart, values schema, CI value sets
+├── terraform/
+│   ├── environments/foundation/    # OIDC, CI roles, ECR. Persistent, applied by hand
+│   ├── environments/dev/           # VPC, compute, RDS, EKS, Argo CD. Ephemeral
+│   └── modules/                    # networking, security-groups, compute, compute-iam,
+│                                   # data, eks, lb-controller, argocd, foundation-iam, ecr
+├── docs/                           # diagrams, design decisions, operations guide
+└── notes/                          # engineering notes
 ```
 
-Two Terraform states, on purpose: `foundation` holds what CI itself depends on to run — if it lived in the same state as the ephemeral environment, destroying the environment would delete the very roles needed to bring it back. `dev` is the only environment wired up beyond that; a `prod` environment would be added the same way (reusing the shared modules) when it's actually needed.
+## Quick start
 
----
+Setup, required secrets and variables, and day-to-day operation are in [docs/operations.md](docs/operations.md). In short:
 
-## 🛠️ Usage & Deployment
-
-### Infrastructure Deployment
-
-The infrastructure is modular and managed via Terraform, split across two states. Neither config hardcodes an AWS profile (CI authenticates via OIDC-assumed credentials in its environment, not a named profile), so for local runs set one yourself first:
 ```bash
-export AWS_PROFILE=sofa
+# 1. Foundation: once, by hand (CI cannot create its own permissions)
+cd terraform/environments/foundation && terraform init && terraform apply
+
+# 2. Dev: by hand, or from the Actions tab with "Terraform — Manual Up / Down"
+cd terraform/environments/dev && terraform init && terraform apply
 ```
 
-**1. Foundation — once, manually, before anything else:**
-```bash
-cd terraform/environments/foundation
-terraform init
-terraform plan -out=tfplan
-terraform apply tfplan
-```
-This creates the GitHub OIDC provider, the three CI roles, and the ECR repo. It's applied by hand (not via CI) since CI's own permission to run Terraform comes from the roles this step creates.
+## Honest limitations
 
-**2. Dev environment — as often as you like:**
-```bash
-cd terraform/environments/dev
-terraform init
-terraform plan -out=tfplan
-terraform apply tfplan
-```
+This is a learning platform built to production patterns, not a production system. Known trade-offs, all deliberate and all cheap to change:
 
+- **HTTP only.** The ALBs listen on port 80. TLS with ACM is not configured yet.
+- **Single NAT gateway and single-AZ RDS.** The app tier spans two AZs, but the database and NAT do not, to keep dev cost low.
+- **No final database snapshot.** RDS uses `skip_final_snapshot = true`, so every teardown deletes the dev database. Fine for disposable data.
+- **Dev tracks the chart on `main`.** Chart changes reach dev as soon as they merge. A production environment would pin a chart tag.
+- **Two runtime paths.** The EC2 path is kept next to EKS until the new path is proven, then removed in a separate change.
+- **Observability and scanning are not built yet.** See the status table.
 
+## Related repositories
 
-### CI/CD Pipeline
-
-The GitHub Actions workflow triggers automatically on pushes and pull requests to the `main` branch. It executes local tests, builds the Docker image utilizing the GitHub Actions cache (`type=gha`), authenticates to AWS via OIDC, and pushes the immutable artifact to ECR. On a push (not PRs), a final `deploy` job runs the Ansible `app_servers` playbook over SSH via the bastion to pull and run the new image on the app server.
-
-The deploy job needs one additional repository secret beyond `ECR_REPOSITORY_URL` and `AWS_ACCOUNT_ID`:
-
-- `BASTION_SSH_PRIVATE_KEY` — the private half of the `gitops-platform` key pair registered in the `compute-iam` module, used to SSH-proxy through the bastion to the private app server.
-
-### Terraform Pipeline
-
-A second workflow ([`terraform.yml`](.github/workflows/terraform.yml)) plans and applies infrastructure changes:
-
-- **Any PR touching the `dev` environment or the modules it uses** runs `terraform plan` using a **read-only** OIDC role (`gitops-platform-tf-plan-role`) and posts the plan as a PR comment — safe even on a PR from a fork, since it can't change anything. Changes to `foundation` are applied manually (see below) and aren't part of this pipeline.
-- **A push to `main`** re-runs that same read-only plan, uploads it as an artifact, then a second job downloads it and runs `terraform apply` on the *exact* reviewed plan using a separate, more privileged OIDC role (`gitops-platform-tf-apply-role`). That job targets the `dev` GitHub Environment, which requires manual approval before it's allowed to run — merging to `main` never silently changes infrastructure.
-
-Since Terraform now runs on a GitHub Actions runner instead of your laptop, two values that used to come from your local machine have to come from repo config instead:
-
-- `SSH_PUBLIC_KEY` (**repository variable**, not secret — it's a public key) — the contents of `~/.ssh/gitops-platform.pub`. The `aws_key_pair` resource used to read this from a local file path via `file()`, which doesn't exist on a CI runner.
-- `ADMIN_IP` (**repository secret**) — your IP in `x.x.x.x/32` form, for the bastion's SSH ingress rule. This used to be fetched live via an HTTP call to whatever machine ran `terraform apply` — harmless locally, but in CI that machine is a GitHub-hosted runner with a random, constantly-changing IP, which would have silently locked the bastion to the wrong address on every run.
-
-### Ephemeral Dev Environment
-
-This is a learning project — there's no reason to pay for a VPC/NAT/ALB/RDS that sits idle. The `dev` environment (network, compute, database) is designed to be destroyed and recreated on demand, while `foundation` (CI roles, ECR) stays up permanently so tearing `dev` down never breaks the pipeline.
-
-Three ways it gets torn down or spun up:
-
-- **On demand** — [`terraform-manage.yml`](.github/workflows/terraform-manage.yml), a `workflow_dispatch` workflow. From the Actions tab, run it and pick `apply` or `destroy`. Gated behind the same `dev` environment approval as everything else.
-- **Automatically on merge** — the existing Terraform pipeline (above) applies on every push to `main`, so merging a change brings the environment up if it's down.
-- **Automatically every night** — [`terraform-nightly-destroy.yml`](.github/workflows/terraform-nightly-destroy.yml) tears it down on a schedule, **unattended, without the approval gate** — that's deliberate: a safety net for forgetting only works if it doesn't wait for you to approve it. It no-ops harmlessly if the environment's already down.
-
-Caveat worth knowing: RDS is created with `skip_final_snapshot = true`, so **every teardown deletes the database with no backup**. Fine for a learning environment with disposable data; not a pattern to carry into anything real.
-
-### Kubernetes and GitOps (in progress)
-
-The EC2 path is being replaced by Kubernetes in stages; it stays live until the new path is proven.
-
-- **Cluster:** `terraform/modules/eks` creates the EKS control plane and a managed node group. Access is only through EKS access entries (CI apply role as admin, CI plan role read-only, plus `EKS_ADMIN_PRINCIPALS`); the creator is not an implicit admin. The VPC CNI add-on enforces NetworkPolicy.
-- **Ingress:** the AWS Load Balancer Controller (`terraform/modules/lb-controller`, IRSA) turns the chart's Ingress into an internet-facing ALB. It is installed by Terraform, not Argo CD, so it is destroyed after the apps and can still delete their load balancers.
-- **Packaging:** [`helm/app`](helm/app) is a hardened chart, gated in CI by [`helm-chart.yml`](.github/workflows/helm-chart.yml).
-- **Delivery:** Terraform installs Argo CD and a root Application right after the cluster. Argo CD reads [`gitops-platform-config`](https://github.com/joue-zero/gitops-platform-config) (app, metrics-server for the HPA), so a recreated environment rebuilds itself from Git.
-- **Releases:** after each image push, the `update-gitops` job in [`ci.yml`](.github/workflows/ci.yml) commits the new image tag to the config repo, and Argo CD rolls it out. A rollback is a `git revert` there.
-
-Verified on a real cluster: the pods run under the `restricted` Pod Security profile, a release and a rollback through Git each take seconds, manual drift is reverted, the HPA reads metrics, NetworkPolicy blocks outbound traffic while allowing DNS, and the ALB serves `/health` from the internet.
-
-Before relying on it:
-
-1. Re-apply `foundation` by hand (done once; needed again only if its code changes).
-2. Add a `GITOPS_CONFIG_TOKEN` repository secret: a fine-grained token with *Contents: read and write* on `gitops-platform-config` only. Without it the `update-gitops` job fails with a clear message.
-3. Optionally set the `EKS_ADMIN_PRINCIPALS` repository variable (comma-separated IAM ARNs) to use `kubectl` on a CI-created cluster.
-
-Then remove the EC2 path (`compute`, the `nginx`/`docker`/`app-deploy` Ansible roles, the CI deploy job) in one separate change.
-
-### Branching Strategy
-
-Trunk-based, not GitFlow: one long-lived `main` branch, short-lived feature branches merged via PR. Environments are promotion targets gated by required reviewers on a GitHub Environment (`dev` today; `prod` the same way once it exists), not separate long-lived branches — this matches the GitOps direction the later phases (ArgoCD) are already headed in.
-
+- [`gitops-platform-config`](https://github.com/joue-zero/gitops-platform-config): the desired state that Argo CD applies.
